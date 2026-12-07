@@ -1,10 +1,10 @@
 ---
-name: 7an-SharpStoryboard
+name: 7an-sharpstoryboard
 description: 分镜头脚本编导锐评与修改意见全流程管理。当用户提交视频分镜头脚本（xlsx 表格）要求"锐评/打分/评审/修改意见"，或提交新一轮修改稿要求复核，或要求生成《脚本修改意见》Word 文档，或要求把修改直接写回脚本表格时使用。封装七轮实战验证的评审工作流：编导视角多维度打分、事实核查纪律、版本化修改意见文档（v1→vN）、停改线定稿判定、时长工程核算与表格直写。
 agent_created: true
 ---
 
-# 7an-SharpStoryboard：分镜头脚本编导锐评工作流
+# 7an-sharpstoryboard：分镜头脚本编导锐评工作流
 
 ## Overview
 
