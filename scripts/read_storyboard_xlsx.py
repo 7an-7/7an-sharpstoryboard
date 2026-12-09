@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Read a storyboard workbook and report shot lengths and speech density."""
+"""Read an XLSX or CSV storyboard and report shot lengths and speech density."""
 
 import argparse
+import csv
 from dataclasses import dataclass, field
 from datetime import time, timedelta
 import math
+from pathlib import Path
 import re
 import sys
 import unicodedata
@@ -120,34 +122,35 @@ def inspect_shot(row_number, row, columns, rate, report):
 
     shot = f"镜 {raw_id}（第 {row_number} 行）"
     report.shots += 1
+    start = report.duration
     seconds = parse_duration(raw_seconds)
     if seconds is None:
         report.duration_missing = True
-        report.issues.append(f"{shot}的时长缺失或无法解析，公式须有缓存值")
+        report.issues.append(f"{shot}的时长缺失或无法解析")
     else:
         report.duration += seconds
+    timing = ("名义时间轴待核" if report.duration_missing else
+              f"名义时间轴 {start:g}–{report.duration:g}s")
+    details = [shot, timing]
 
-    if not report.speech_known:
-        return
     count = sum(len(clean_narration(value)) for value in speech_cells if present(value))
     report.narration_chars += count
-    if not count:
-        return
+    if count:
+        raw_window = cell_at(row, columns["window"][0]) if "window" in columns else None
+        window = parse_duration(raw_window) if present(raw_window) else seconds
+        if window is None or (seconds is not None and window > seconds):
+            report.issues.append(f"{shot}的可用口播时间无法判定")
+        else:
+            density = count / window
+            basis = "口播窗口" if present(raw_window) else "镜头时长"
+            details.append(f"{count} 字 / {window:g}s {basis} = {density:.2f} 字/秒")
+            if density > rate:
+                details.append("口播超载")
+    print(" | ".join(details))
 
-    raw_window = cell_at(row, columns["window"][0]) if "window" in columns else None
-    window = parse_duration(raw_window) if present(raw_window) else seconds
-    if window is None or (seconds is not None and window > seconds):
-        report.issues.append(f"{shot}的可用口播时间无法判定")
-        return
 
-    density = count / window
-    flag = " | 口播超载" if density > rate else ""
-    basis = "口播窗口" if present(raw_window) else "镜头时长"
-    print(f"{shot} | {count} 字 / {window:g}s {basis} = {density:.2f} 字/秒{flag}")
-
-
-def inspect_sheet(sheet, rate):
-    rows = enumerate(sheet.iter_rows(values_only=True), start=1)
+def inspect_table(title, source_rows, rate):
+    rows = enumerate(source_rows, start=1)
     preamble = []
     for row_number, row in rows:
         if not any(present(value) for value in row):
@@ -159,7 +162,7 @@ def inspect_sheet(sheet, rate):
     else:
         return None
 
-    print(f"=== SHEET: {sheet.title} ===")
+    print(f"=== SHEET: {title} ===")
     for row_number, row in preamble:
         print_row(row_number, row)
 
@@ -197,16 +200,7 @@ def print_report(report, rate):
         print(f"待核 | {issue}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="按表头只读核算分镜 XLSX 的时长和逐镜口播密度")
-    parser.add_argument("path", help="XLSX 文件路径")
-    parser.add_argument("sheet", nargs="?", help="工作表名，省略时逐张检查可见工作表")
-    parser.add_argument("--speech-rate", type=float, default=4.5,
-                        help="口播预警阈值，默认 4.5 字/秒")
-    args = parser.parse_args()
-    if not math.isfinite(args.speech_rate) or args.speech_rate <= 0:
-        parser.error("--speech-rate 必须是有限正数")
-
+def inspect_workbook(path, sheet_name, rate, parser):
     try:
         from openpyxl import load_workbook
         from openpyxl.utils.exceptions import InvalidFileException
@@ -214,28 +208,54 @@ def main():
         parser.exit(2, "缺少 openpyxl，请先安装 requirements.txt 中的依赖。\n")
 
     try:
-        workbook = load_workbook(args.path, read_only=True, data_only=True)
+        workbook = load_workbook(path, read_only=True, data_only=True)
     except (OSError, BadZipFile, InvalidFileException) as error:
         parser.exit(2, f"无法读取工作簿：{error}\n")
 
-    report_count = 0
-    has_issues = False
     try:
-        if args.sheet and args.sheet not in workbook.sheetnames:
-            parser.exit(2, f"找不到工作表 {args.sheet!r}。可用工作表："
+        if sheet_name and sheet_name not in workbook.sheetnames:
+            parser.exit(2, f"找不到工作表 {sheet_name!r}。可用工作表："
                            f"{', '.join(workbook.sheetnames)}\n")
-        sheets = ([workbook[args.sheet]] if args.sheet else
+        sheets = ([workbook[sheet_name]] if sheet_name else
                   [sheet for sheet in workbook.worksheets if sheet.sheet_state == "visible"])
         for sheet in sheets:
-            report = inspect_sheet(sheet, args.speech_rate)
-            if report is not None:
-                report_count += 1
-                has_issues |= bool(report.issues)
-                print_report(report, args.speech_rate)
+            yield inspect_table(sheet.title, sheet.iter_rows(values_only=True), rate)
     finally:
         workbook.close()
 
-    if not report_count:
+
+def inspect_csv(path, rate, parser):
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            return inspect_table(path.name, csv.reader(file, strict=True), rate)
+    except (OSError, UnicodeError, csv.Error) as error:
+        parser.exit(2, f"无法读取 CSV，请确认文件为 UTF-8 逗号分隔格式：{error}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="按表头只读核算分镜时长和逐镜口播密度")
+    parser.add_argument("path", type=Path, help="XLSX 或 UTF-8 CSV 文件路径")
+    parser.add_argument("sheet", nargs="?", help="XLSX 工作表名，省略时逐张检查可见工作表")
+    parser.add_argument("--speech-rate", type=float, default=4.5,
+                        help="口播预警阈值，默认 4.5 字/秒")
+    args = parser.parse_args()
+    if not math.isfinite(args.speech_rate) or args.speech_rate <= 0:
+        parser.error("--speech-rate 必须是有限正数")
+
+    if args.path.suffix.casefold() == ".csv":
+        if args.sheet:
+            parser.error("CSV 不接受工作表名")
+        reports = [inspect_csv(args.path, args.speech_rate, parser)]
+    else:
+        reports = inspect_workbook(args.path, args.sheet, args.speech_rate, parser)
+
+    found = has_issues = False
+    for report in reports:
+        if report is not None:
+            found = True
+            has_issues |= bool(report.issues)
+            print_report(report, args.speech_rate)
+    if not found:
         parser.exit(2, "未找到同时包含镜号与时长的表头，请核对工作表和列名。\n")
     return 2 if has_issues else 0
 

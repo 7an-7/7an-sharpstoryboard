@@ -20,6 +20,15 @@ class StoryboardReaderTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "storyboard.xlsx"
 
+    def run_reader(self, path, *options):
+        before = hashlib.sha256(path.read_bytes()).digest()
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), str(path), *options],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(before, hashlib.sha256(path.read_bytes()).digest())
+        return result
+
     def run_workbook(self, tables, *options):
         book = Workbook()
         book.remove(book.active)
@@ -28,13 +37,7 @@ class StoryboardReaderTests(unittest.TestCase):
             for row in rows:
                 sheet.append(row)
         book.save(self.path)
-        before = hashlib.sha256(self.path.read_bytes()).digest()
-        result = subprocess.run(
-            [sys.executable, "-X", "utf8", str(SCRIPT), str(self.path), *options],
-            capture_output=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(before, hashlib.sha256(self.path.read_bytes()).digest())
-        return result
+        return self.run_reader(self.path, *options)
 
     def test_column_order_headers_and_total_rows(self):
         rows = [
@@ -64,7 +67,8 @@ class StoryboardReaderTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("9 字 / 1s 口播窗口 = 9.00 字/秒 | 口播超载", run.stdout)
         self.assertIn("narration chars: 9", run.stdout)
-        self.assertNotIn("镜 02（第", run.stdout)
+        self.assertIn("镜 02（第 3 行） | 名义时间轴 6–15s", run.stdout)
+        self.assertNotIn("0 字 /", run.stdout)
 
     def test_can_change_rate_without_changing_the_density(self):
         run = self.run_workbook({"分镜": [
@@ -89,9 +93,11 @@ class StoryboardReaderTests(unittest.TestCase):
             ("分镜号", "时长", "画面"),
             ("01", 3, "有效镜头"), ("02", "随剪", "缺秒数"), ("03", "=2+2", "未缓存"),
             (None, None, "缺镜号"), ("04", False, "错误格式"), ("05", "00:60", "错误时码"),
+            ("06", 2, "时长已知，起止点未知"),
         ]})
         self.assertEqual(run.returncode, 2)
-        self.assertIn("已知时长小计: 3s | 总时长待核", run.stdout)
+        self.assertIn("已知时长小计: 5s | 总时长待核", run.stdout)
+        self.assertIn("镜 06（第 8 行） | 名义时间轴待核", run.stdout)
         for row in range(3, 8):
             self.assertIn(f"第 {row} 行", run.stdout)
         self.assertNotIn("TOTAL duration", run.stdout)
@@ -144,21 +150,39 @@ class StoryboardReaderTests(unittest.TestCase):
 
     def test_three_example_tables(self):
         examples = {
-            "documentary": (10, "镜 02（第 3 行）"),
-            "advertisement": (15, "镜 03（第 4 行）"),
-            "aigc-short": (10, "镜 02（第 3 行）"),
+            "documentary": (10, "镜 02（第 3 行）", "4–6s", 22),
+            "advertisement": (15, "镜 02（第 3 行）", "4–9s", 7),
+            "aigc-short": (10, "镜 02（第 3 行）", "3–7s", 12),
         }
-        for name, (duration, marker) in examples.items():
+        for name, (duration, marker, timeline, count) in examples.items():
             with self.subTest(name=name):
-                with (ROOT / "examples" / f"{name}.csv").open(encoding="utf-8-sig", newline="") as file:
+                path = ROOT / "examples" / f"{name}.csv"
+                with path.open(encoding="utf-8-sig", newline="") as file:
                     rows = list(csv.reader(file))
-                run = self.run_workbook({"分镜": rows})
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn(f"TOTAL duration: {duration}s", run.stdout)
-                self.assertIn(marker, run.stdout)
-                if name != "advertisement":
-                    self.assertTrue(any(marker in line and "口播超载" in line
-                                        for line in run.stdout.splitlines()))
+                xlsx = self.run_workbook({"分镜": rows})
+                csv_result = self.run_reader(path)
+                for run in (xlsx, csv_result):
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f"TOTAL duration: {duration}s", run.stdout)
+                    shot = next(line for line in run.stdout.splitlines() if line.startswith(marker))
+                    self.assertIn(f"名义时间轴 {timeline} | {count} 字 /", shot)
+                    self.assertEqual("口播超载" in shot, name != "advertisement")
+
+    def test_bom_and_ragged_row_in_csv(self):
+        path = self.path.with_suffix(".csv")
+        path.write_text("画面,镜号,时长,旁白\n开场,01,3\n进入,02,2,欢迎入场\n", encoding="utf-8-sig")
+        run = self.run_reader(path)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("TOTAL duration: 5s", run.stdout)
+        self.assertIn("narration chars: 4", run.stdout)
+
+    def test_malformed_csv_is_rejected(self):
+        path = self.path.with_suffix(".csv")
+        path.write_text('镜号,时长,旁白\n01,3,"引号未闭合', encoding="utf-8")
+        run = self.run_reader(path)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("无法读取 CSV", run.stderr)
+        self.assertNotIn("TOTAL duration", run.stdout)
 
 
 if __name__ == "__main__":
